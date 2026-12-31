@@ -33,3 +33,4 @@ jobs:
         with:
           name: TeleponBT
           path: app/build/outputs/apk/debug/app-debug.apk
+          mkdir -p app/src/main/res/mipmap-xxxhdpi && cp logo.png app/src/main/res/mipmap-xxxhdpi/ic_logo.png

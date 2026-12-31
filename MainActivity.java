@@ -5,9 +5,6 @@ import android.app.*;
 import android.bluetooth.*;
 import android.content.pm.PackageManager;
 import android.media.*;
-import android.media.Ringtone;
-import android.media.RingtoneManager;
-import android.media.audiofx.AcousticEchoCanceler;
 import android.os.*;
 import android.view.WindowManager;
 import android.widget.*;
@@ -110,9 +107,11 @@ public class MainActivity extends Activity {
             .setCancelable(false)
             .setPositiveButton("Angkat", (d, w) -> new Thread(() -> {
                 try {
-                    s.getOutputStream().write(1);
+                    OutputStream o = s.getOutputStream();
+                    o.write(1);
+                    o.flush();
                     talk(s);
-                } catch (IOException e) { end(s); }
+                } catch (IOException e) { say("Gagal angkat: " + e.getMessage()); end(s); }
             }).start())
             .setNegativeButton("Tolak", (d, w) -> end(s))
             .create();
@@ -129,9 +128,9 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 try {
                     s.connect();
-                    if (s.getInputStream().read() != 1) throw new IOException();
+                    if (s.getInputStream().read() != 1) throw new IOException("Ditolak");
                     talk(s);
-                } catch (IOException | SecurityException e) { end(s); }
+                } catch (IOException | SecurityException e) { say("Gagal memanggil: " + e.getMessage()); end(s); }
             }).start();
         } catch (IOException | SecurityException e) { say("Gagal memanggil."); }
     }
@@ -144,52 +143,58 @@ public class MainActivity extends Activity {
         new Thread(() -> record(s)).start();
         AudioTrack out = null;
         try {
-            int size = Math.max(2048, AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT));
+            int size = Math.max(4096, AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT));
             out = new AudioTrack(
                 new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
                 new AudioFormat.Builder().setSampleRate(RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build(),
                 size, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+            if (out.getState() != AudioTrack.STATE_INITIALIZED) throw new IOException("Speaker gagal nyala");
             out.play();
-            DataInputStream in = new DataInputStream(s.getInputStream());
+            InputStream in = s.getInputStream();
             byte[] buf = new byte[640];
-            while (socket == s) {
-                in.readFully(buf);
-                out.write(buf, 0, buf.length);
+            int n;
+            while (socket == s && (n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            if (socket == s) say("Panggilan berakhir: " + e.getMessage());
         } finally {
-            if (out != null) out.release();
+            if (out != null) { try { out.stop(); } catch (Exception ignored) {} out.release(); }
             end(s);
         }
     }
 
     void record(BluetoothSocket s) {
         AudioRecord mic = null;
-        AcousticEchoCanceler echo = null;
         try {
             int size = Math.max(4096, AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT));
             mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size);
-            if (AcousticEchoCanceler.isAvailable()) {
-                echo = AcousticEchoCanceler.create(mic.getAudioSessionId());
-                if (echo != null) echo.setEnabled(true);
+            if (mic.getState() != AudioRecord.STATE_INITIALIZED) {
+                mic.release();
+                mic = new AudioRecord(MediaRecorder.AudioSource.MIC, RATE,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size);
+            }
+            if (mic.getState() != AudioRecord.STATE_INITIALIZED) {
+                say("Mikrofon gagal nyala, tapi panggilan tetap jalan. Cek izin mikrofon.");
+                return;
             }
             mic.startRecording();
             OutputStream o = s.getOutputStream();
             byte[] buf = new byte[640];
             while (socket == s) {
                 int n = mic.read(buf, 0, buf.length);
-                if (n <= 0) break;
-                if (mute) Arrays.fill(buf, (byte) 0);
-                o.write(buf, 0, n);
+                if (n == AudioRecord.ERROR_INVALID_OPERATION || n == AudioRecord.ERROR_BAD_VALUE) break;
+                if (n <= 0) continue;
+                if (mute) Arrays.fill(buf, 0, n, (byte) 0);
+                synchronized (o) { o.write(buf, 0, n); o.flush(); }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            if (socket == s) say("Mikrofon error: " + e.getMessage());
         } finally {
-            if (echo != null) echo.release();
-            if (mic != null) mic.release();
-            end(s);
+            if (mic != null) { try { mic.stop(); } catch (Exception ignored) {} mic.release(); }
         }
     }
 
@@ -205,9 +210,9 @@ public class MainActivity extends Activity {
     void hangUp() { BluetoothSocket s = socket; if (s != null) end(s); }
 
     synchronized void end(BluetoothSocket s) {
-        try { s.close(); } catch (IOException ignored) { }
-        if (socket != s) return;
+        if (socket != s) { try { s.close(); } catch (IOException ignored) {} return; }
         socket = null;
+        try { s.close(); } catch (IOException ignored) { }
         ((AudioManager) getSystemService(AUDIO_SERVICE)).setMode(AudioManager.MODE_NORMAL);
         say("Panggilan berakhir.");
     }
